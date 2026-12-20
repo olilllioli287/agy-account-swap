@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Fake macOS /usr/bin/security double for sandboxed agy-swap tests.
+
+Strictly operates inside $FAKE_SECURITY_DIR and never touches the real macOS Keychain.
+Supported command shapes:
+  - find-generic-password -s <service> -a <account> -w   (also accepts -wa <account>)
+  - -i  (reads single line `add-generic-password -U -s ... -a ... -w ...` from stdin)
+
+Fault injection via FAKE_SECURITY_MODE:
+  - hang             : write PID atomically to $FAKE_SECURITY_DIR/hang.pid and sleep 300s
+  - hang-ignore-term : ignore SIGTERM, write PID atomically, and sleep 300s
+  - fail-write       : on `-i`, echo command line to stderr and exit 1 without writing state
+  - write-noop-exit0 : on `-i`, do nothing and exit 0 without modifying state
+  - write-truncate   : on `-i`, write only the first half of the password bytes and exit 0
+  - fail-read[:code] : on `find-generic-password`, print stderr error and exit 36 (or <code>)
+  - hex              : on `find-generic-password`, output even-length hex string and exit 0
+  - multiline        : on `find-generic-password`, output two lines and exit 0
+"""
+import fcntl
+import json
+import os
+import shlex
+import signal
+import sys
+import time
+from pathlib import Path
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def append_locked(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        f.write(text)
+        f.flush()
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+def slot_path(state_dir: Path, service: str, account: str) -> Path:
+    if "/" in service or "/" in account or service in ("", ".", "..") or account in ("", ".", ".."):
+        raise ValueError("invalid service or account")
+    return state_dir / f"{service}__{account}"
+
+
+def log_call(state_dir: Path, argv, stdin_len: int, op: str, service=None, account=None) -> None:
+    # NEVER log stdin content or password values; only argv, stdin byte length, and target slot metadata.
+    entry = {
+        "argv": argv,
+        "stdin_len": stdin_len,
+        "op": op,
+        "service": service,
+        "account": account,
+    }
+    append_locked(state_dir / "calls.log", json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def parse_find_args(args):
+    service = None
+    account = None
+    want_password = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "-s":
+            i += 1
+            if i >= len(args):
+                return None
+            service = args[i]
+        elif tok == "-a":
+            i += 1
+            if i >= len(args):
+                return None
+            account = args[i]
+        elif tok == "-w":
+            want_password = True
+        elif tok == "-wa":
+            want_password = True
+            i += 1
+            if i >= len(args):
+                return None
+            account = args[i]
+        else:
+            return None
+        i += 1
+    if service is None or account is None or not want_password:
+        return None
+    return service, account
+
+
+def parse_add_tokens(tokens):
+    if not tokens or tokens[0] != "add-generic-password":
+        return None
+    update = False
+    service = None
+    account = None
+    password = None
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "-U":
+            update = True
+        elif tok == "-s":
+            i += 1
+            if i >= len(tokens):
+                return None
+            service = tokens[i]
+        elif tok == "-a":
+            i += 1
+            if i >= len(tokens):
+                return None
+            account = tokens[i]
+        elif tok == "-w":
+            i += 1
+            if i >= len(tokens):
+                return None
+            password = tokens[i]
+        else:
+            return None
+        i += 1
+    if service is None or account is None or password is None:
+        return None
+    return update, service, account, password
+
+
+def main() -> int:
+    state_dir_raw = os.environ.get("FAKE_SECURITY_DIR", "").strip()
+    if not state_dir_raw:
+        sys.stderr.write("fake-security: FAKE_SECURITY_DIR is not set\n")
+        return 2
+    state_dir = Path(state_dir_raw)
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    argv = sys.argv[1:]
+    mode = os.environ.get("FAKE_SECURITY_MODE", "").strip()
+
+    # Record raw argv and current PID immediately.
+    append_locked(state_dir / "argv.log", " ".join(argv) + "\n")
+    atomic_write_bytes(state_dir / "last.pid", f"{os.getpid()}\n".encode("utf-8"))
+
+    if mode in ("hang", "hang-ignore-term"):
+        if mode == "hang-ignore-term":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        op = argv[0] if argv else "unknown"
+        log_call(state_dir, argv, 0, op=op)
+        atomic_write_bytes(state_dir / "hang.pid", f"{os.getpid()}\n".encode("utf-8"))
+        time.sleep(300)
+        return 0
+
+    if argv and argv[0] == "find-generic-password":
+        parsed = parse_find_args(argv[1:])
+        if parsed is None:
+            log_call(state_dir, argv, 0, op="find-generic-password")
+            sys.stderr.write("security: invalid find-generic-password arguments\n")
+            return 2
+        service, account = parsed
+        log_call(state_dir, argv, 0, op="find-generic-password", service=service, account=account)
+
+        if mode == "fail-read" or mode.startswith("fail-read:"):
+            code = 36
+            if ":" in mode:
+                try:
+                    code = int(mode.split(":", 1)[1])
+                except ValueError:
+                    code = 36
+            sys.stderr.write("security: SecKeychainSearchCopyNext: User interaction is not allowed.\n")
+            return code
+
+        if mode == "multiline":
+            sys.stdout.buffer.write(b"first-line-token\nsecond-line-extra\n")
+            sys.stdout.buffer.flush()
+            return 0
+
+        try:
+            target = slot_path(state_dir, service, account)
+        except ValueError:
+            sys.stderr.write("security: invalid service or account\n")
+            return 2
+
+        if mode == "hex":
+            if target.exists():
+                raw = target.read_bytes()
+                hex_text = raw.hex() if raw else "0a0b0c0d"
+            else:
+                hex_text = "7b22726566726573685f746f6b656e223a226865782d746f6b227d0a"
+            sys.stdout.buffer.write((hex_text + "\n").encode("ascii"))
+            sys.stdout.buffer.flush()
+            return 0
+
+        if not target.exists():
+            sys.stderr.write(
+                "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n"
+            )
+            return 44
+
+        data = target.read_bytes()
+        sys.stdout.buffer.write(data + b"\n")
+        sys.stdout.buffer.flush()
+        return 0
+
+    if argv == ["-i"]:
+        raw_stdin = sys.stdin.buffer.read()
+        stdin_len = len(raw_stdin)
+        try:
+            text = raw_stdin.decode("utf-8")
+        except UnicodeDecodeError:
+            log_call(state_dir, argv, stdin_len, op="interactive")
+            sys.stderr.write("security: invalid UTF-8 on stdin\n")
+            return 1
+
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        if len(lines) != 1:
+            log_call(state_dir, argv, stdin_len, op="interactive")
+            sys.stderr.write("security: expected a single command line on stdin\n")
+            return 1
+
+        line = lines[0]
+        try:
+            tokens = shlex.split(line, posix=True)
+        except ValueError as exc:
+            log_call(state_dir, argv, stdin_len, op="interactive")
+            sys.stderr.write(f"security: parse error: {exc}\n")
+            return 1
+
+        parsed = parse_add_tokens(tokens)
+        if parsed is None:
+            log_call(state_dir, argv, stdin_len, op="interactive")
+            sys.stderr.write("security: unsupported interactive command\n")
+            return 1
+
+        update, service, account, password = parsed
+        log_call(state_dir, argv, stdin_len, op="add-generic-password", service=service, account=account)
+
+        if mode == "fail-write":
+            # Deliberately echo the full stdin line (including secret) to verify caller redaction.
+            sys.stderr.write(f"security: fail-write: {line}\n")
+            return 1
+
+        if mode == "write-noop-exit0":
+            # Simulate `security -i` exiting 0 even though the inner add-generic-password did nothing.
+            return 0
+
+        try:
+            target = slot_path(state_dir, service, account)
+        except ValueError:
+            sys.stderr.write("security: invalid service or account\n")
+            return 2
+
+        if target.exists() and not update:
+            sys.stderr.write(
+                "security: SecKeychainItemCreateFromContent (<default>): The specified item already exists in the keychain.\n"
+            )
+            return 45
+
+        encoded = password.encode("utf-8")
+        if mode == "write-truncate":
+            truncated = encoded[: max(1, len(encoded) // 2)] if len(encoded) > 1 else b""
+            atomic_write_bytes(target, truncated)
+            return 0
+
+        atomic_write_bytes(target, encoded)
+        return 0
+
+    log_call(state_dir, argv, 0, op=argv[0] if argv else "empty")
+    sys.stderr.write(f"security: unsupported arguments: {argv!r}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
